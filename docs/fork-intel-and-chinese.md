@@ -79,6 +79,22 @@ Debug 下只有开发者设置过 `UpdateFeedURL` 本地源才会主动查）。
 `CompositorSettingsView.swift`（Settings 页面）是上游高频改动文件。上游 v1.9 曾以
 Settings 子页的形式重新引入更新入口，合并时已再次隐藏。
 
+### 1.6 第三方 C 库的 x86_64 SIMD（合并上游后必查）
+
+上游只构建 arm64，引入第三方 C 库时可能只加入 arm64 的 SIMD 源文件（如 libwebp 的
+`*_neon.c`），x86_64 的对应实现（`*_sse2.c`/`*_sse41.c`）没进工程。本机 / CI 的
+Verify 只编本机架构（arm64），**发现不了**；只有 Build Intel app 做通用构建才在链接时
+报 `symbol(s) not found for architecture x86_64`。
+
+上游 v1.8.3 加入 WebP 导出时即踩此坑（`_VP8EncDspInitSSE2` 等一批符号）。修法：
+在 `project.pbxproj` 的 `PBXFileSystemSynchronizedBuildFileExceptionSet` →
+`additionalCompilerFlagsByRelativePath` 里，给该库所有 `.c` 文件（本例 61 个）的编译参数
+追加 `-U__SSE2__ -U__SSE4_1__ -U__AVX2__`，让 x86_64 走纯 C 实现；arm64 本就无这些宏，
+NEON 路径不受影响。这样不必从上游补一堆 SSE 源文件，改动集中在一处。
+
+**合并上游后**：若上游新增了第三方 C 库或改了 libwebp，先确认通用构建能过（本机编不了就看
+CI 的 Build Intel app），链接错误优先怀疑此类缺失的架构专有符号。
+
 ---
 
 ## 二、简体中文界面
@@ -328,5 +344,6 @@ python3 -c "import json; json.load(open('Compositor/Localizable.xcstrings'))"   
 - [ ] 格式说明符（`%@`/`%lld`/`%lf`）与被插值变量类型匹配吗？key 里的特殊符号逐字符一致吗？
 - [ ] 存盘字段（`rawValue`、工程格式）没被误翻译成中文吧？
 - [ ] Intel：`ARCHS` 仍是 `"arm64 x86_64"`，构建产物 `lipo -archs` 含 x86_64 吧？
+- [ ] 第三方 C 库（libwebp 等）：新引入的库在 x86_64 上也链接得过吧（1.6，看 CI 通用构建）？
 - [ ] 更新检查仍是禁用状态吧（1.5）：菜单无「Check for Updates…」、`SUEnableAutomaticChecks` 为 `false`、Settings 侧栏无「更新」页？
 - [ ] 合并上游：冲突处保留了 `loc()`、新功能补了翻译、无冲突残留标记吧？
