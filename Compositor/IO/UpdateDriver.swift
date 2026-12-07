@@ -21,10 +21,10 @@ import Sparkle
         let downloaded = state.stage != .notDownloaded
         let alert = NSAlert()
         alert.icon = NSApp.applicationIconImage
-        alert.messageText = "A new version of \(name) is available!"
+        alert.messageText = String(format: loc("A new version of %@ is available!"), name)
         alert.informativeText = downloaded
-            ? "\(name) \(appcastItem.displayVersionString) is ready to install — you have \(current)."
-            : "\(name) \(appcastItem.displayVersionString) is now available — you have \(current). Would you like to download it now?"
+            ? String(format: loc("%@ %@ is ready to install — you have %@."), name, appcastItem.displayVersionString, current)
+            : String(format: loc("%@ %@ is now available — you have %@. Would you like to download it now?"), name, appcastItem.displayVersionString, current)
         // Always set, even with nothing listed, so the alert is the same width every time.
         alert.accessoryView = Self.list(Self.changes(in: appcastItem))
         alert.addButton(withTitle: downloaded ? "Install and Relaunch" : "Install Update")

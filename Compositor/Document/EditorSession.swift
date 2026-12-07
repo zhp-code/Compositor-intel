@@ -1,11 +1,12 @@
 import SwiftUI
+import AVFoundation
 import UniformTypeIdentifiers
 
 struct ImageLayer: Identifiable, Equatable {
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && lhs.name == rhs.name && lhs.isVisible == rhs.isVisible && lhs.transform == rhs.transform
             && lhs.asset?.image === rhs.asset?.image && lhs.parentID == rhs.parentID && lhs.isGroup == rhs.isGroup && lhs.opacity == rhs.opacity && lhs.blendMode == rhs.blendMode && lhs.mask == rhs.mask && lhs.maskSourceID == rhs.maskSourceID && lhs.adjustment == rhs.adjustment && lhs.shape == rhs.shape && lhs.text == rhs.text && lhs.effects == rhs.effects
-            && lhs.gifAnimation == rhs.gifAnimation
+            && lhs.gifAnimation == rhs.gifAnimation && lhs.movie == rhs.movie
     }
     let id: UUID
     var asset: ImportedImage?
@@ -20,6 +21,7 @@ struct ImageLayer: Identifiable, Equatable {
     var maskSourceID: UUID?
     var mask: LayerMask?
     /// Masks scoped to frames in an imported GIF. The frames remain part of this one layer.
+    var movie: MovieLink?
     var gifAnimation: GIFAnimation? = nil
     var adjustment: LayerAdjustment?
     /// Set on layers the Shape tool made; see `liveShape`.
@@ -43,7 +45,8 @@ struct ImageLayer: Identifiable, Equatable {
         self.name = name
     }
 
-    init(id: UUID, asset: ImportedImage?, name: String, isVisible: Bool, transform: LayerTransform, parentID: UUID? = nil, isGroup: Bool = false, opacity: Double = 1, blendMode: LayerBlendMode = .normal, mask: LayerMask? = nil, maskSourceID: UUID? = nil, adjustment: LayerAdjustment? = nil, shape: LayerShape? = nil, effects: LayerEffects? = nil, text: LayerText? = nil, gifAnimation: GIFAnimation? = nil) {
+    init(id: UUID, asset: ImportedImage?, name: String, isVisible: Bool, transform: LayerTransform, parentID: UUID? = nil, isGroup: Bool = false, opacity: Double = 1, blendMode: LayerBlendMode = .normal, mask: LayerMask? = nil, maskSourceID: UUID? = nil, adjustment: LayerAdjustment? = nil, shape: LayerShape? = nil, effects: LayerEffects? = nil, text: LayerText? = nil, gifAnimation: GIFAnimation? = nil, movie: MovieLink? = nil) {
+        self.movie = movie
         self.id = id
         self.asset = asset
         self.name = name
@@ -134,7 +137,8 @@ final class EditorSession {
     }
     var gifTimelineFrames: [GIFTimelineFrame] {
         guard let animation = activeLayer?.gifAnimation else { return [] }
-        return animation.frames.map { frame in
+        // The timeline applies timing overrides for playback and needs the source delays for Original.
+        return animation.sourceFrames.map { frame in
             GIFTimelineFrame(index: frame.index, thumbnail: animation.framePixels[frame.index]?.thumbnail ?? frame.thumbnail,
                              duration: frame.duration)
         }
@@ -166,7 +170,8 @@ final class EditorSession {
 
     /// Frame navigation stays in runtime state; pixel edits are immutable assets stored on the animation.
     /// A shape color being chosen is drawn in place of the committed pixels and is not part of the saved document.
-    func displayedAsset(for layer: ImageLayer) -> ImportedImage? {
+    func displayedAsset(for layer: ImageLayer, onCanvas: Bool = false) -> ImportedImage? {
+        if onCanvas, let preview = moviePreview, preview.id == layer.id { return preview.frame }
         let saved = savedAsset(for: layer)
         if let preview = shapeColorPreview, preview.layerID == layer.id, let saved {
             return ImportedImage(image: preview.image, thumbnail: saved.thumbnail, name: saved.name)
@@ -180,11 +185,31 @@ final class EditorSession {
         return layer.gifAnimation?.framePixels[timeline.selectedFrameIndex] ?? timeline.displayedAsset ?? layer.asset
     }
 
-    func displayedLayer(for layer: ImageLayer) -> ImageLayer {
-        guard let asset = displayedAsset(for: layer), asset.image !== layer.asset?.image else { return layer }
+    func displayedLayer(for layer: ImageLayer, onCanvas: Bool = false) -> ImageLayer {
+        guard let asset = displayedAsset(for: layer, onCanvas: onCanvas), asset.image !== layer.asset?.image else { return layer }
         var displayed = layer
         displayed.asset = asset
         return displayed
+    }
+
+    /// What Hue/Saturation, Levels or a filter is previewing on the layer, if anything.
+    func colorPreviewImage(for id: UUID) -> CGImage? {
+        filterEdit?.previewImage(for: id) ?? levels?.previewImage(for: id) ?? hueSaturation?.previewImage(for: id)
+    }
+
+    /// The layer its effects are made from while Hue/Saturation, Levels or a filter previews on it: the preview's
+    /// pixels, drawn at `transform` (grown, for a filter that reaches past the layer's edge). A preview made on a
+    /// smaller copy has its effects scaled down with it, so a stroke keeps its width. Nil when nothing previews.
+    func colorPreviewLayer(for layer: ImageLayer, transform: LayerTransform) -> ImageLayer? {
+        guard let image = colorPreviewImage(for: layer.id), let asset = layer.asset,
+              layer.transform.size.width > 0, transform.size.width > 0 else { return nil }
+        var previewing = layer
+        previewing.asset = ImportedImage(image: image, thumbnail: asset.thumbnail, name: asset.name)
+        // The layer's pixels per point, and the preview's: their ratio is how much smaller the preview was made.
+        let full = CGFloat(asset.image.width) / layer.transform.size.width
+        let shown = CGFloat(image.width) / transform.size.width
+        if let effects = layer.effects, abs(shown / full - 1) > 0.001 { previewing.effects = effects.scaled(by: shown / full) }
+        return previewing
     }
 
     func selectedGIFFrameIndex(for layerID: UUID) -> Int? {
@@ -346,6 +371,16 @@ final class EditorSession {
     var blurMode: BlurToolMode = .liquify
     /// The Brush's two modes: Paint lays down the foreground color, Erase clears pixels away (B and E).
     var brushMode: BrushToolMode = .paint
+    /// The Brush's tip, for painting and erasing alike. Each keeps its own size: a broad airbrush and a fine pen
+    /// aren't the same brush resized.
+    var brushKind = BrushKind.airbrush {
+        didSet {
+            guard brushKind != oldValue else { return }
+            brushKindSizes[oldValue] = brushSettings.diameter
+            if let size = brushKindSizes[brushKind] { brushSettings.diameter = size }
+        }
+    }
+    @ObservationIgnored var brushKindSizes: [BrushKind: CGFloat] = [.pen: 6, .pencil: 4]
     /// The tool rail's icon, which follows the mode a tool is in.
     func symbol(for tool: NavigationTool) -> String {
         tool == .brush && brushMode == .erase ? "eraser" : tool.symbol
@@ -457,6 +492,11 @@ final class EditorSession {
             ToolDefaults.set(gridAppearance.style.rawValue, "gridStyle")
             ToolDefaults.set(gridAppearance.opacity, "gridOpacity")
         }
+    }
+    /// The floating Grid panel previews without writing to the saved tool preferences.
+    var gridPreview: (grid: LayoutGrid, appearance: GridAppearance)?
+    var visibleGrid: (grid: LayoutGrid, appearance: GridAppearance)? {
+        gridPreview ?? (showsGrid ? (layoutGrid, gridAppearance) : nil)
     }
     /// User guides, as View › Show › Guides (⌘;) and ⌘H leave them. Hidden guides do not snap. Turning them on, or making
     /// a guide, also brings them back from ⌘H.
@@ -1053,6 +1093,9 @@ final class EditorSession {
         document?.layers.swapAt(a, b)
         endEdit()
     }
+    var moviePlayback: (id: UUID, player: AVPlayer)?
+    var moviePreview: (id: UUID, frame: ImportedImage)?
+
     private struct ImportRequest {
         let files: [(url: URL, scoped: Bool)]
         let point: CGPoint?
@@ -1105,12 +1148,14 @@ final class EditorSession {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             // A CMYK file making a new document: its profile is kept and chosen, for proofing and for CMYK export when
             // it's asked for.
+            let type = UTType(filenameExtension: url.pathExtension)
+            let isMovie = type?.conforms(to: .quickTimeMovie) == true || type?.conforms(to: .mpeg4Movie) == true
             let startsDocument = document == nil
             var psdProfile: CMYKProfile?
             defer {
                 if startsDocument, document != nil {
                     if projectURL == nil { sourceImageURL = url }
-                    if let profile = psdProfile ?? CMYK.profile(ofImageAt: url) { proofProfile = CMYK.adopt(profile) }
+                    if !isMovie, let profile = psdProfile ?? CMYK.profile(ofImageAt: url) { proofProfile = CMYK.adopt(profile) }
                 }
             }
             do {
@@ -1119,7 +1164,10 @@ final class EditorSession {
                     total + (layer.asset.map { $0.image.width * $0.image.height } ?? 0)
                         + (layer.gifAnimation?.framePixels.values.reduce(0) { $0 + $1.image.width * $1.image.height } ?? 0)
                 } ?? 0
-                if RawImporter.matches(url) {
+                if isMovie {
+                    let (movie, frame) = try await MovieFramePicker.open(url, remainingPixels: DocumentLimits.documentPixelBudget - usedPixels)
+                    insert(frame, centeredAt: point, movie: movie)
+                } else if RawImporter.matches(url) {
                     guard let size = RawImporter.pixelSize(url) else { throw ImageImportError.unreadable }
                     guard size.width <= DocumentLimits.maxSide, size.height <= DocumentLimits.maxSide,
                           size.width * size.height <= DocumentLimits.documentPixelBudget - usedPixels else { throw ImageImportError.tooLarge }
@@ -1204,7 +1252,7 @@ final class EditorSession {
         }
     }
 
-    func insert(_ asset: ImportedImage, centeredAt point: CGPoint? = nil, gifAnimation: GIFAnimation? = nil) {
+    func insert(_ asset: ImportedImage, centeredAt point: CGPoint? = nil, gifAnimation: GIFAnimation? = nil, movie: MovieLink? = nil) {
         beginEdit("Import")
         defer { endEdit() }
         if document == nil {
@@ -1217,6 +1265,7 @@ final class EditorSession {
             x: floor(center.x - CGFloat(asset.image.width) / 2),
             y: floor(center.y - CGFloat(asset.image.height) / 2)))
         layer.gifAnimation = gifAnimation
+        layer.movie = movie
         layer.parentID = activeLayer?.isGroup == true ? activeLayerID : activeLayer?.parentID
         if let parent = layer.parentID { collapsedGroupIDs.remove(parent) }
         self.document?.layers.append(layer)

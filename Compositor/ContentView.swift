@@ -119,6 +119,10 @@ struct ContentView: View {
                         }
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("editor")) } action: { canvasFrame = $0 }
                     }
+                    if !session.canvasOnly, let layer = session.activeLayer, let movie = layer.movie {
+                        Divider()
+                        MovieTimeline(session: session, layer: layer, link: movie).id(layer.id)
+                    }
                     if !session.canvasOnly,
                        let gifLayerID = session.gifTimelineLayerID,
                        session.activeLayerID == gifLayerID,
@@ -142,7 +146,6 @@ struct ContentView: View {
                                     onDuplicateFrame: { await session.duplicateGIFFrame(at: $0, for: gifLayerID) },
                                     onDeleteFrame: { await session.deleteGIFFrames(at: [$0], for: gifLayerID) })
                             .id(gifLayerID)
-                            .frame(height: 110)
                             .releasesFocusOnCommit(session)
                     }
                 }
@@ -165,7 +168,7 @@ struct ContentView: View {
     // Split again for 1.1: the chain outgrew the type checker once more.
     @ViewBuilder private var editorChrome: some View {
         editorStack
-        .background(Color(white: 0.14))
+        .background(CompositorAppearance.editorBackground)
         .background {
             if let applicationDelegate, applicationDelegate.projects.workspace == nil {
                 ProjectWindowBridge(controller: applicationDelegate.projects).frame(width: 0, height: 0)
@@ -200,7 +203,6 @@ struct ContentView: View {
             }
         }
         .onAppear { applicationDelegate?.showEditor = { openWindow(id: "editor") } }
-        .preferredColorScheme(.dark)
         // Canvas Only (F): the canvas runs up under where the title bar was, so no gray strip is left across the top.
         // The toolbar itself is hidden and shown by the window (see `toggleCanvasOnly`), which lays its buttons out
         // again properly; hidden here instead, it came back with the tabs over the window buttons.
@@ -208,11 +210,16 @@ struct ContentView: View {
         .navigationTitle(session.projectURL?.deletingPathExtension().lastPathComponent ?? "Untitled")
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                Button { requestNewCanvas() } label: { Label("New canvas", systemImage: "plus") }
+                Button { requestNewCanvas() } label: {
+                    Image(systemName: "plus")
+                }
+                    .buttonStyle(EditorToolbarPillStyle(circular: true))
+                    .accessibilityLabel("New canvas")
                     .help("New canvas (⌘N)").accessibilityIdentifier("newCanvasToolbar")
                     .disabled(session.isImporting || session.showsBusy || session.levels != nil)
                     .modifier(NewProjectDropTarget(workspace: applicationDelegate?.workspace))
             }
+            .sharedBackgroundVisibility(.hidden)
             ToolbarSpacer(.fixed, placement: .navigation)
             if let workspace = applicationDelegate?.workspace {
                 ToolbarItem(placement: .navigation) {
@@ -228,26 +235,26 @@ struct ContentView: View {
             // Without this spacer, the growing tab strip pushes the primary actions left.
             ToolbarSpacer(.flexible, placement: .navigation)
             ToolbarItem(placement: .primaryAction) {
-                Button("Fit") { session.fit() }.help("Fit canvas in window (⌘0)")
-                    .accessibilityIdentifier("fitCanvas").disabled(session.document == nil)
-                    .padding(.horizontal, 4)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button("100%") { session.zoom(to: 1) }.help("Actual pixels (⌘1)")
-                    .accessibilityIdentifier("actualPixels").disabled(session.document == nil)
-                    .padding(.horizontal, 4)
-            }
-            ToolbarItem(placement: .primaryAction) {
-                HStack(spacing: 0) {
+                HStack(spacing: 6) {
+                    Button("Fit") { session.fit() }
+                        .help("Fit canvas in window (⌘0)").accessibilityIdentifier("fitCanvas")
+                    Button { session.zoom(to: 1) } label: {
+                        Text("100%").padding(.horizontal, 8)
+                    }
+                        .help("Actual pixels (⌘1)").accessibilityIdentifier("actualPixels")
                     Button { session.zoomKeyboard(by: 1) } label: {
                         Image(systemName: "plus.magnifyingglass")
-                    }.help("Zoom in (⌘+)").disabled(session.document == nil)
+                    }
+                    .help("Zoom in (⌘+)").accessibilityLabel(loc("Zoom in"))
                     Button { session.zoomKeyboard(by: -1) } label: {
                         Image(systemName: "minus.magnifyingglass")
-                    }.help("Zoom out (⌘−)").disabled(session.document == nil)
+                    }
+                    .help("Zoom out (⌘−)").accessibilityLabel(loc("Zoom out"))
                 }
-                .padding(.horizontal, 4)
+                .buttonStyle(EditorToolbarPillStyle())
+                .disabled(session.document == nil)
             }
+            .sharedBackgroundVisibility(.hidden)
         }
     }
 
@@ -310,7 +317,7 @@ struct ContentView: View {
         }
         // A folder brings in the images directly inside it.
         .fileImporter(isPresented: $session.showsImporter,
-                      allowedContentTypes: UTType.importableImages + [.folder], allowsMultipleSelection: true) { result in
+                      allowedContentTypes: UTType.importableImages + [.quickTimeMovie, .mpeg4Movie, .folder], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls): Task { await session.importImages(urls) }
             case .failure(let error):
@@ -319,16 +326,14 @@ struct ContentView: View {
         }
         .alert("Import couldn’t finish", isPresented: Binding(
             get: { session.importError != nil }, set: { if !$0 { session.importError = nil } })) {
-                // No cancel role: an alert with only a cancel button gets a second OK of its own.
-                Button("OK") { session.importError = nil }
+                // No buttons: SwiftUI's own single OK, which clears the error through the binding. A button of ours got a
+                // second OK beside it.
             } message: { Text(session.importError ?? "") }
         .alert("Couldn’t paint", isPresented: Binding(get: { session.brushError != nil },
             set: { if !$0 { session.brushError = nil } })) {
-                Button("OK") { session.brushError = nil }
             } message: { Text(session.brushError ?? "") }
         .alert("Couldn’t crop", isPresented: Binding(get: { session.cropError != nil },
             set: { if !$0 { session.cropError = nil } })) {
-                Button("OK") { session.cropError = nil }
             } message: { Text(session.cropError ?? "") }
     }
     private func requestNewCanvas() {
